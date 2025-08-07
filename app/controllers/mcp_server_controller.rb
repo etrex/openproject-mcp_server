@@ -20,7 +20,7 @@ class McpServerController < ApplicationController
         message: "OpenProject MCP Server is running",
         version: OpenProject::McpServer::VERSION,
         transport: "Streamable HTTP",
-        available_tools: ["projects", "work_packages", "get_work_package", "edit_work_package", "create_work_package", "delete_work_package"]
+        available_tools: ["projects", "work_packages", "get_work_package", "edit_work_package", "create_work_package", "delete_work_package", "list_assignable_users"]
       }
     else
       head :method_not_allowed
@@ -32,7 +32,9 @@ class McpServerController < ApplicationController
   def handle_mcp_request
     begin
       # 解析 JSON-RPC 請求
-      mcp_request = JSON.parse(request.body.read)
+      request_body = request.body.read
+      Rails.logger.info "MCP Request body: #{request_body}"
+      mcp_request = JSON.parse(request_body)
       
       case mcp_request['method']
       when 'initialize'
@@ -43,6 +45,10 @@ class McpServerController < ApplicationController
         render json: tools_call_response(mcp_request['id'], mcp_request['params'])
       when 'ping'
         render json: ping_response(mcp_request['id'])
+      when 'notifications/initialized'
+        # OpenAI MCP sends this notification after initialization
+        # Notifications don't require a response, but we'll send an empty one
+        head :no_content
       else
         render json: error_response(mcp_request['id'], -32601, "Method not found")
       end
@@ -59,7 +65,7 @@ class McpServerController < ApplicationController
       jsonrpc: "2.0",
       id: id,
       result: {
-        protocolVersion: "2024-11-05",
+        protocolVersion: "2025-06-18",
         capabilities: {
           tools: {},
           resources: {}
@@ -293,6 +299,34 @@ class McpServerController < ApplicationController
           },
           required: ["work_package_id"]
         }
+      },
+      {
+        name: "list_assignable_users",
+        description: "取得可以被分派任務的使用者列表。可依專案篩選，或取得全域可用使用者。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            project_id: {
+              type: "integer",
+              description: "專案 ID（可選，不提供則取得全域可分派使用者）"
+            },
+            include_groups: {
+              type: "boolean",
+              description: "是否包含群組（目前尚未實作）",
+              default: false
+            },
+            role_filter: {
+              type: "string",
+              description: "角色篩選（可選，如 'Project admin', 'Member', 'admin' 等）"
+            },
+            limit: {
+              type: "integer",
+              description: "限制回傳的使用者數量",
+              default: 50,
+              maximum: 200
+            }
+          }
+        }
       }
     ]
     
@@ -320,6 +354,8 @@ class McpServerController < ApplicationController
       CreateWorkPackageTool.new.call(**arguments.deep_symbolize_keys)
     when 'delete_work_package'
       DeleteWorkPackageTool.new.call(**arguments.deep_symbolize_keys)
+    when 'list_assignable_users'
+      ListAssignableUsersTool.new.call(**arguments.deep_symbolize_keys)
     else
       "❌ 未知的工具: #{tool_name}"
     end
@@ -349,7 +385,7 @@ class McpServerController < ApplicationController
   def error_response(id, code, message)
     {
       jsonrpc: "2.0",
-      id: id,
+      id: id || 1, # Ensure id is never null
       error: {
         code: code,
         message: message
